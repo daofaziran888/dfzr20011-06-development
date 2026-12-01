@@ -41,6 +41,9 @@ from app.services.photo import PhotoService
 from app.services.marker import MarkerService
 from app.services.report import ReportService
 from app.services.offline_sync import OfflineSyncService
+from app.services.baseline import BaselineService
+from app.services.count_receipt import CountReceiptService
+from app.services.revisit_verify import RevisitVerifyService
 
 
 class TestPatrolToDispatchChain(unittest.TestCase):
@@ -314,6 +317,183 @@ class TestOfflineSync(unittest.TestCase):
         self.assertEqual(result["synced"], 1)
         route_species = store.get_route_species(2)
         self.assertGreater(len(route_species), 0)
+
+
+class TestRevisitVerifyChain(unittest.TestCase):
+    """复访核验全链路：回执同步→同群候选→核对→入账→溯源→复访领取。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._db_path = tempfile.mktemp(suffix="_revisit.sqlite3")
+        Path(cls._db_path).unlink(missing_ok=True)
+        os.environ["WORKBENCH_DB"] = cls._db_path
+        import app.store as sm
+        sm.store.path = Path(cls._db_path)
+        sm.store.__init__()
+        cls.receipt = CountReceiptService()
+        cls.verify = RevisitVerifyService()
+        cls.baseline = BaselineService()
+
+    @classmethod
+    def tearDownClass(cls):
+        Path(cls._db_path).unlink(missing_ok=True)
+
+    def test_01_seed_receipts_and_verify_ready(self):
+        """种子：甲乙两组各报12只的回执与核验单就绪"""
+        receipts = store.rows("count_receipt")
+        self.assertEqual(len(receipts), 4)
+        verify = store.find("revisit_verify", 1)
+        self.assertIsNotNone(verify)
+        self.assertEqual(verify["申报合计"], 24)
+        self.assertEqual(verify["确认数量"], 8)
+        self.assertEqual(verify["待核差额"], 4)
+
+    def test_02_sync_detects_same_group_candidates(self):
+        """同物种+同调查范围+时间重叠的回执同步后自动生成核验单"""
+        values_a = {
+            "物种名称": "夜鹭", "调查区域": "龙子湖南岸", "观测地点": "南岸湾区",
+            "班组": "甲组", "观测人员": "李监测", "观测数量": 6,
+            "北岸数量": 6, "南岸数量": 0,
+            "观测开始": "2026-11-28 14:00", "观测结束": "2026-11-28 15:00",
+        }
+        values_b = {
+            "物种名称": "夜鹭", "调查区域": "龙子湖南岸", "观测地点": "南岸湾区",
+            "班组": "乙组", "观测人员": "王巡护", "观测数量": 6,
+            "北岸数量": 6, "南岸数量": 0,
+            "观测开始": "2026-11-28 14:30", "观测结束": "2026-11-28 15:30",
+        }
+        entry_a, _ = self.receipt.create_entry(values_a)
+        entry_b, _ = self.receipt.create_entry(values_b)
+        before = len(store.rows("revisit_verify"))
+        _, msg_a = self.receipt.run_action(entry_a["id"], "同步回执")
+        # 只有一条已同步，不成簇，不生成核验单
+        self.assertEqual(len(store.rows("revisit_verify")), before)
+        _, msg_b = self.receipt.run_action(entry_b["id"], "同步回执")
+        self.assertIn("已生成核验单", msg_b)
+        self.assertEqual(len(store.rows("revisit_verify")), before + 1)
+        # 两条回执进入待复核
+        self.assertEqual(store.find("count_receipt", entry_a["id"])["status"], "待复核")
+        self.assertEqual(store.find("count_receipt", entry_b["id"])["status"], "待复核")
+
+    def test_03_other_day_receipt_not_clustered(self):
+        """隔日回执时间不重叠，不能抵扣本轮，不进入同一核验单"""
+        values = {
+            "物种名称": "夜鹭", "调查区域": "龙子湖南岸", "观测地点": "南岸湾区",
+            "班组": "丙组", "观测人员": "赵巡护", "观测数量": 6,
+            "北岸数量": 6, "南岸数量": 0,
+            "观测开始": "2026-11-27 14:00", "观测结束": "2026-11-27 15:00",
+        }
+        entry, _ = self.receipt.create_entry(values)
+        before = len(store.rows("revisit_verify"))
+        _, msg = self.receipt.run_action(entry["id"], "同步回执")
+        self.assertNotIn("已生成核验单", msg)
+        self.assertEqual(len(store.rows("revisit_verify")), before)
+        # 隔日回执保持已同步，未被拉入核验
+        self.assertEqual(store.find("count_receipt", entry["id"])["status"], "已同步")
+
+    def test_04_reconcile_registers_confirmed_and_disputed(self):
+        """现场核对：登记确认数量与待核差额"""
+        verify_id = len(store.rows("revisit_verify"))  # test_02 生成的核验单
+        entry, msg = self.verify.reconcile(
+            verify_id, confirmed=6, disputed=0,
+            conclusion="两组均拍到同一群6只", operator="李监测",
+        )
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["确认数量"], 6)
+        self.assertEqual(entry["status"], "核验中")
+
+    def test_05_settle_only_confirmed_never_24(self):
+        """关键：入账只计确认数量8，不把两份各12加成24"""
+        entry, msg = self.baseline.settle_count(4, 1, operator="李监测")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["本次计数"], 8)
+        self.assertNotEqual(entry["本次计数"], 24)
+        # 核验单与回执都已入账
+        self.assertEqual(store.find("revisit_verify", 1)["status"], "已入账")
+        self.assertEqual(store.find("count_receipt", 1)["status"], "已入账")
+        self.assertEqual(store.find("count_receipt", 2)["status"], "已入账")
+
+    def test_06_pending_disputed_keeps_verify_pending(self):
+        """待核差额>0：核验单入账后仍待办，现场端能处理待核差额"""
+        verify = store.find("revisit_verify", 1)
+        self.assertEqual(verify["待核差额"], 4)
+        self.assertTrue(verify["pending"])
+        self.assertIn("转复访", verify["备注说明"])
+
+    def test_07_settle_is_idempotent(self):
+        """同一核验单不能重复入账"""
+        entry, msg = self.baseline.settle_count(4, 1)
+        self.assertIsNone(entry)
+        self.assertIn("不能重复办理", msg)
+        self.assertEqual(store.find("baseline", 4)["本次计数"], 8)
+
+    def test_08_trace_counts_to_source_receipts(self):
+        """已完成的调查能回查每个数来自哪条观测"""
+        trace = self.baseline.trace_counts(4)
+        self.assertIsNotNone(trace)
+        self.assertEqual(trace["本次计数"], 8)
+        self.assertEqual(len(trace["入账明细"]), 1)
+        self.assertEqual(trace["入账明细"][0]["数量"], 8)
+        self.assertEqual(trace["入账明细"][0]["来源核验单"], "VER-0001")
+        verifies = trace["核验溯源"]
+        self.assertEqual(len(verifies), 1)
+        receipt_codes = {r["回执编号"] for r in verifies[0]["来源回执"]}
+        self.assertEqual(receipt_codes, {"RCPT-0001", "RCPT-0002"})
+
+    def test_09_supplement_keeps_team_and_location(self):
+        """补报保留人员和地点，两组各自记录可分别检查"""
+        values = {
+            "物种名称": "白鹭", "调查区域": "淠河中游浅滩", "观测地点": "堤脚浅滩南汊",
+            "班组": "乙组", "观测人员": "王巡护", "观测数量": 3,
+            "北岸数量": 0, "南岸数量": 3,
+            "观测开始": "2026-11-28 10:00", "观测结束": "2026-11-28 10:20",
+            "补报说明": "补报",
+        }
+        entry, missing = self.receipt.create_entry(values)
+        self.assertEqual(missing, [])
+        self.assertEqual(entry["班组"], "乙组")
+        self.assertEqual(entry["观测人员"], "王巡护")
+        self.assertEqual(entry["观测地点"], "堤脚浅滩南汊")
+        self.assertEqual(entry["补报说明"], "补报")
+        # 两组各自记录仍可分别检索
+        team_a = [r for r in store.rows("count_receipt") if r.get("班组") == "甲组"]
+        team_b = [r for r in store.rows("count_receipt") if r.get("班组") == "乙组"]
+        self.assertGreaterEqual(len(team_a), 1)
+        self.assertGreaterEqual(len(team_b), 2)
+
+    def test_10_claim_revisit_area_for_next_shift(self):
+        """下一班凭本底调查领取复访区域"""
+        claim, msg = self.baseline.claim_revisit(
+            4, shift="2026-11-29 早班", claimant="张巡护",
+            area="淠河中游浅滩南区", target="核验向南4只是否同群",
+        )
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "待领取")
+        self.assertEqual(claim["关联调查"], "BASE-0004")
+        claims = self.baseline.revisit_claims(4)
+        self.assertTrue(any(c["id"] == claim["id"] for c in claims))
+
+    def test_11_criteria_shows_scope_rules_and_conditions(self):
+        """待核期间可查：调查范围、同群判定、纳入本轮计数的条件"""
+        criteria = self.verify.verify_criteria(1)
+        self.assertIsNotNone(criteria)
+        self.assertEqual(criteria["调查范围"], "淠河中游浅滩")
+        rules = criteria["同群判定"]["判定规则"]
+        self.assertIn("同一物种", rules)
+        self.assertIn("观测时间重叠", rules)
+        conditions = criteria["纳入本轮计数条件"]
+        self.assertTrue(any("待核差额不计入" in c for c in conditions))
+        candidates = criteria["同群判定"]["候选回执"]
+        self.assertEqual(len(candidates), 2)
+
+    def test_12_unconfirmed_baseline_cannot_settle_or_claim(self):
+        """本底调查未确认：不能办理计数，也不能领取复访"""
+        entry, msg = self.baseline.settle_count(3, 1)
+        self.assertIsNone(entry)
+        self.assertIn("未确认", msg)
+        claim, msg = self.baseline.claim_revisit(3, "2026-11-29 早班", "张巡护")
+        self.assertIsNone(claim)
+        self.assertIn("未确认", msg)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
-import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type { ActionResult, BaselineTrace, EntryRow, OverviewResult, PageResult, VerifyCriteria } from '@/data/types'
 
 export { moduleMeta }
 
@@ -66,5 +66,57 @@ export async function downloadEntries(
 export async function loadOverview(): Promise<OverviewResult> {
   const response = await request('/api/overview')
   if (!response.ok) throw new Error('运营概览读取失败')
+  return await response.json()
+}
+
+// ── 复访核验 ─────────────────────────────────────────────
+
+export async function reconcileVerify(
+  verifyId: number,
+  payload: { confirmed: number; disputed: number; conclusion?: string; operator?: string },
+): Promise<ActionResult> {
+  const query = new URLSearchParams({
+    confirmed: String(payload.confirmed),
+    disputed: String(payload.disputed),
+    conclusion: payload.conclusion ?? '',
+    operator: payload.operator ?? '',
+  })
+  const response = await request(`/api/cross/verify/${verifyId}/reconcile?${query}`, { method: 'POST' })
+  return await response.json()
+}
+
+export async function settleVerify(
+  baselineId: number,
+  verifyId: number,
+  operator = '',
+): Promise<ActionResult> {
+  const query = new URLSearchParams({ verify_id: String(verifyId), operator })
+  const response = await request(`/api/cross/baseline/${baselineId}/settle?${query}`, { method: 'POST' })
+  return await response.json()
+}
+
+export async function fetchVerifyCriteria(verifyId: number): Promise<VerifyCriteria> {
+  const response = await request(`/api/cross/verify/${verifyId}/criteria`)
+  if (!response.ok) throw new Error('核验判定读取失败')
+  return await response.json()
+}
+
+export async function fetchBaselineTrace(baselineId: number): Promise<BaselineTrace> {
+  const response = await request(`/api/cross/baseline/${baselineId}/trace`)
+  if (!response.ok) throw new Error('计数溯源读取失败')
+  return await response.json()
+}
+
+export async function claimRevisit(
+  baselineId: number,
+  payload: { shift: string; claimant: string; area?: string; target?: string },
+): Promise<ActionResult> {
+  const query = new URLSearchParams({
+    shift: payload.shift,
+    claimant: payload.claimant,
+    area: payload.area ?? '',
+    target: payload.target ?? '',
+  })
+  const response = await request(`/api/cross/baseline/${baselineId}/claim-revisit?${query}`, { method: 'POST' })
   return await response.json()
 }

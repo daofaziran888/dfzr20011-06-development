@@ -20,6 +20,8 @@ from app.services.photo import PhotoService
 from app.services.species import SpeciesService
 from app.services.marker import MarkerService
 from app.services.report import ReportService
+from app.services.baseline import BaselineService
+from app.services.revisit_verify import RevisitVerifyService
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -186,6 +188,111 @@ def link_species_to_route(species_id: int, route_id: int = Query(...)) -> Action
         return ActionResult(ok=False, message="物种记录或路线不存在")
     store.link_species_to_route(species_id, route_id)
     return ActionResult(ok=True, message="物种记录已关联到巡护路线")
+
+
+# ═══════════════════════════════════════════════════════
+# 复访核验 API：回执同步 → 同群候选 → 核对 → 入账 → 溯源 → 复访领取
+# ═══════════════════════════════════════════════════════
+
+@router.post("/cross/receipt/sync-batch")
+def receipt_sync_batch(payload: dict[str, Any]) -> dict[str, Any]:
+    """现场端批量同步计数回执：落库为已同步，并检测同群候选生成核验单。"""
+    batch = payload.get("batch", payload.get("data", []))
+    if not isinstance(batch, list):
+        return {"received": 0, "synced": 0, "failed": 0, "errors": ["数据格式错误：batch 应为数组"]}
+    from app.services.count_receipt import CountReceiptService
+    svc = CountReceiptService()
+    verify_svc = RevisitVerifyService()
+    before_codes = {row.get("核验单号") for row in store.rows("revisit_verify")}
+    results: dict[str, Any] = {"received": len(batch), "synced": 0, "failed": 0, "errors": [], "receipts": []}
+    for item in batch:
+        values = {k: v for k, v in item.items() if not k.startswith("_")}
+        entry, missing = svc.create_entry(values)
+        if entry is None:
+            results["failed"] += 1
+            results["errors"].append(f"缺少必填字段：{'、'.join(missing)}")
+            continue
+        synced, message = svc.run_action(entry["id"], "同步回执")
+        if synced is None:
+            results["failed"] += 1
+            results["errors"].append(message)
+            continue
+        results["synced"] += 1
+        results["receipts"].append(synced)
+    verify_svc.detect_candidates()
+    created = sorted(
+        {row.get("核验单号") for row in store.rows("revisit_verify")} - before_codes
+    )
+    if created:
+        results["verify_created"] = created
+    return results
+
+
+@router.post("/cross/verify/{verify_id}/reconcile", response_model=ActionResult)
+def verify_reconcile(
+    verify_id: int,
+    confirmed: int = Query(...),
+    disputed: int = Query(...),
+    conclusion: str = Query(default=""),
+    operator: str = Query(default=""),
+) -> ActionResult:
+    """现场核对：登记确认数量与待核差额，待核部分不加总、不计入本轮。"""
+    svc = RevisitVerifyService()
+    entry, message = svc.reconcile(verify_id, confirmed, disputed, conclusion, operator)
+    return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+@router.get("/cross/verify/{verify_id}/criteria")
+def verify_criteria(verify_id: int) -> dict[str, Any]:
+    """待核项查询：调查范围、同群判定规则与候选、纳入本轮计数的条件。"""
+    svc = RevisitVerifyService()
+    result = svc.verify_criteria(verify_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"核验单 {verify_id} 不存在或已归档")
+    return result
+
+
+@router.post("/cross/baseline/{baseline_id}/settle", response_model=ActionResult)
+def baseline_settle(
+    baseline_id: int,
+    verify_id: int = Query(...),
+    operator: str = Query(default=""),
+) -> ActionResult:
+    """本底调查凭调查计数回执办理本次计数：只入确认数量，待核差额转复访。"""
+    svc = BaselineService()
+    entry, message = svc.settle_count(baseline_id, verify_id, operator)
+    return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+@router.get("/cross/baseline/{baseline_id}/trace")
+def baseline_trace(baseline_id: int) -> dict[str, Any]:
+    """溯源：回查本底调查每个数来自哪条观测回执。"""
+    svc = BaselineService()
+    result = svc.trace_counts(baseline_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"调查记录 {baseline_id} 不存在或已归档")
+    return result
+
+
+@router.post("/cross/baseline/{baseline_id}/claim-revisit", response_model=ActionResult)
+def baseline_claim_revisit(
+    baseline_id: int,
+    shift: str = Query(...),
+    claimant: str = Query(...),
+    area: str = Query(default=""),
+    target: str = Query(default=""),
+) -> ActionResult:
+    """下一班次凭本底调查记录领取复访区域。"""
+    svc = BaselineService()
+    entry, message = svc.claim_revisit(baseline_id, shift, claimant, area, target)
+    return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+@router.get("/cross/baseline/{baseline_id}/revisit-claims")
+def baseline_revisit_claims(baseline_id: int) -> list[dict[str, Any]]:
+    """本底调查关联的复访领取单。"""
+    svc = BaselineService()
+    return svc.revisit_claims(baseline_id)
 
 
 # ═══════════════════════════════════════════════════════
